@@ -63,6 +63,12 @@ class LunaTrainingApp:
             nargs="?",
             default="Nodules",
         )
+        parser.add_argument(
+            '--balanced',
+            help="Balance the training data to half positve, half negative.",
+            action='store_true',
+            default=False,
+        )
 
         self.cli_args = parser.parse_args(sys_argv)
         self.time_str = datetime.datetime.now().strftime("%Y-%m-%d_%H.%M.%S")
@@ -93,6 +99,7 @@ class LunaTrainingApp:
         train_ds = LunaDataset(
             val_stride=10,
             isValSet_bool=False,
+            ratio_int = int(self.cli_args.balanced)
         )
         batch_size = self.cli_args.batch_size
         if self.use_cuda:
@@ -262,11 +269,25 @@ class LunaTrainingApp:
 
         neg_correct = int((negLabel_mask & negPred_mask).sum())
         pos_correct = int((posLabel_mask & posPred_mask).sum())
+        trueNeg_count = int((negLabel_mask & negPred_mask).sum())
+        truePos_count = int((posLabel_mask & posPred_mask).sum())
+
+        falseNeg_count = pos_count - pos_correct
+        falsePos_count = neg_count - neg_correct
 
         metrics_dict = {}
         metrics_dict["loss/all"] = metrics_t[METRICS_LOSS_NDX].mean()
         metrics_dict["loss/neg"] = metrics_t[METRICS_LOSS_NDX, negLabel_mask].mean()
         metrics_dict["loss/pos"] = metrics_t[METRICS_LOSS_NDX, posLabel_mask].mean()
+
+        metrics_dict['pr/recall'] = \
+                truePos_count / np.float32(truePos_count + falseNeg_count)
+        metrics_dict['pr/precision'] = \
+                truePos_count / np.float32(truePos_count + falsePos_count)
+
+        metrics_dict['pr/f1_score'] = \
+                2 * (metrics_dict['pr/precision'] * metrics_dict['pr/recall']) / \
+                (metrics_dict['pr/precision'] + metrics_dict['pr/recall'])
 
         metrics_dict["correct/all"] = (
             (pos_correct + neg_correct) / np.float32(metrics_t.shape[1]) * 100
@@ -288,6 +309,11 @@ class LunaTrainingApp:
         log.info(
             f"E{epoch_ndx} {mode_str + '_pos':8} {metrics_dict['loss/pos']:.4f} loss, "
             f"{metrics_dict['correct/pos']:-5.1f}% correct ({pos_correct} of {pos_count})"
+        )
+        log.info(
+            f"{metrics_dict['pr/precision']:.4f} precision, "
+            f"{metrics_dict['pr/recall']:.4f} recall, "
+            f"{metrics_dict['pr/f1_score']:.4f} f1_score"
         )
 
         writer = getattr(self, mode_str + "_writer")
