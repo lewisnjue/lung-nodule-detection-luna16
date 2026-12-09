@@ -1,8 +1,8 @@
 from collections import namedtuple
 import math
 import random
-import torch.functional as F
-import random
+import logging
+import torch.nn.functional as F
 import copy
 import csv
 import functools
@@ -17,6 +17,7 @@ from torch.utils.data import Dataset
 from lung_nodule_detection_luna16.utils import IrcTuple, XyzTuple, irc2xyz, xyz2irc
 
 raw_cache = diskcache.FanoutCache("data-unversioned/cache/luna_raw")
+log = logging.getLogger(__name__)
 
 
 def getCtAugmentedCandidate(
@@ -27,54 +28,61 @@ def getCtAugmentedCandidate(
         use_cache=True,
 ):
     if use_cache:
-        ct_chunk , center_irc = getCtRawCandidate(series_uid, center_xyz, width_irc)
+        ct_chunk, center_irc = getCtRawCandidate(series_uid, center_xyz, width_irc)
     else:
         ct = getCt(series_uid)
         ct_chunk, center_irc = ct.getRawCandidate(center_xyz, width_irc)
 
+    ct_t = torch.tensor(ct_chunk).unsqueeze(0).unsqueeze(0).to(torch.float32)
+
     transform_t = torch.eye(4)
-    # .. modifications to transform_tensor will go here . 
+
     for i in range(3):
         if 'flip' in augmentation_dict:
             if random.random() > 0.5:
                 transform_t[i, i] *= -1
+
         if 'offset' in augmentation_dict:
             offset_float = augmentation_dict['offset']
             random_float = (random.random() * 2 - 1)
             transform_t[i, 3] = offset_float * random_float
+
         if 'scale' in augmentation_dict:
             scale_float = augmentation_dict['scale']
             random_float = (random.random() * 2 - 1)
-            transform_t[i, i] *= 1 + scale_float * random_float
-        if 'rotate' in augmentation_dict:
-            angle_rad = random.random() * math.pi * 2
-            s = math.sin(angle_rad)
-            c = math.cos(angle_rad)
+            transform_t[i, i] *= 1.0 + scale_float * random_float
 
-            rotation_t = torch.tensor([
-                [c, -s, 0, 0],
-                [s, c, 0, 0],
-                [0, 0, 1, 0],
-                [0, 0, 0, 1],
-            ])
-            transform_t = rotation_t @ transform_t
-        if 'noise' in augmentation_dict:
-            noise_t  = torch.randn_like(augmented_chunk)
-            noise_t *= augmentation_dict['noise']
-            augmented_chunk += noise_t
-            
-    affine_t  = F.affine_grid(
+    if 'rotate' in augmentation_dict:
+        angle_rad = random.random() * math.pi * 2
+        s = math.sin(angle_rad)
+        c = math.cos(angle_rad)
+
+        rotation_t = torch.tensor([
+            [c, -s, 0, 0],
+            [s, c, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+        ])
+        transform_t @= rotation_t
+
+    affine_t = F.affine_grid(
         transform_t[:3].unsqueeze(0).to(torch.float32),
         ct_t.size(),
         align_corners=False,
-        _)
+    )
+
     augmented_chunk = F.grid_sample(
         ct_t,
         affine_t,
         padding_mode="border",
         align_corners=False,
     ).to('cpu')
-    # ...
+
+    if 'noise' in augmentation_dict:
+        noise_t = torch.randn_like(augmented_chunk)
+        noise_t *= augmentation_dict['noise']
+        augmented_chunk += noise_t
+
     return augmented_chunk[0], center_irc
 
 
@@ -222,19 +230,28 @@ def getCtRawCandidate(series_uid, center_xyz, width_irc):
 
 
 class LunaDataset(Dataset):
-    def __init__(
-        self,
-        val_stride=0,
-        isValSet_bool=None,
-        series_uid=None,
-        ratio_int = 0
-    ):
+    def __init__(self,
+                 val_stride=0,
+                 isValSet_bool=None,
+                 series_uid=None,
+                 sortby_str='random',
+                 ratio_int=0,
+                 augmentation_dict=None,
+                 candidateInfo_list=None,
+                 ):
         self.ratio_int = ratio_int
-        self.candidateInfo_list = copy.copy(
-            getCandidateInfoList(
-                mhd_data_folder="/kaggle/input/datasets/avc0706/luna16/"  # changed temp for testing training on kaggle
+        self.augmentation_dict = augmentation_dict
+
+        if candidateInfo_list:
+            self.candidateInfo_list = copy.copy(candidateInfo_list)
+            self.use_cache = False
+        else:
+            self.candidateInfo_list = copy.copy(
+                getCandidateInfoList(
+                    mhd_data_folder="/kaggle/input/datasets/avc0706/luna16/"
+                )
             )
-        )
+            self.use_cache = True
 
         if series_uid:
             self.candidateInfo_list = [
@@ -248,10 +265,30 @@ class LunaDataset(Dataset):
         elif val_stride > 0:
             del self.candidateInfo_list[::val_stride]
             assert self.candidateInfo_list
+
+        if sortby_str == 'random':
+            random.shuffle(self.candidateInfo_list)
+        elif sortby_str == 'series_uid':
+            self.candidateInfo_list.sort(key=lambda x: (x.series_uid, x.center_xyz))
+        elif sortby_str == 'label_and_size':
+            pass
+        else:
+            raise Exception("Unknown sort: " + repr(sortby_str))
+
         self.negative_list = [
             nt for nt in self.candidateInfo_list if not nt.isNodule_bool
         ]
         self.pos_list = [nt for nt in self.candidateInfo_list if nt.isNodule_bool]
+
+        log.info("{!r}: {} {} samples, {} neg, {} pos, {} ratio".format(
+            self,
+            len(self.candidateInfo_list),
+            "validation" if isValSet_bool else "training",
+            len(self.negative_list),
+            len(self.pos_list),
+            '{}:1'.format(self.ratio_int) if self.ratio_int else 'unbalanced'
+        ))
+
     def shuffleSamples(self):
         if self.ratio_int:
             random.shuffle(self.negative_list)
@@ -267,34 +304,46 @@ class LunaDataset(Dataset):
         if self.ratio_int:
             pos_ndx = ndx // (self.ratio_int + 1)
 
-            if ndx %(self.ratio_int + 1):
-                neg_ndx = ndx - 1 - pos_ndx 
+            if ndx % (self.ratio_int + 1):
+                neg_ndx = ndx - 1 - pos_ndx
                 neg_ndx %= len(self.negative_list)
                 candidateInfo_tup = self.negative_list[neg_ndx]
             else:
                 pos_ndx %= len(self.pos_list)
                 candidateInfo_tup = self.pos_list[pos_ndx]
-        candidateInfo_tup = self.candidateInfo_list[ndx]
+        else:
+            candidateInfo_tup = self.candidateInfo_list[ndx]
+
         width_irc = (32, 48, 48)
 
-        candidate_a, center_irc = getCtRawCandidate(
-            candidateInfo_tup.series_uid,
-            candidateInfo_tup.center_xyz,
-            width_irc,
-        )
+        if self.augmentation_dict:
+            candidate_t, center_irc = getCtAugmentedCandidate(
+                self.augmentation_dict,
+                candidateInfo_tup.series_uid,
+                candidateInfo_tup.center_xyz,
+                width_irc,
+                self.use_cache,
+            )
+        elif self.use_cache:
+            candidate_a, center_irc = getCtRawCandidate(
+                candidateInfo_tup.series_uid,
+                candidateInfo_tup.center_xyz,
+                width_irc,
+            )
+            candidate_t = torch.from_numpy(candidate_a).to(torch.float32)
+            candidate_t = candidate_t.unsqueeze(0)
+        else:
+            ct = getCt(candidateInfo_tup.series_uid)
+            candidate_a, center_irc = ct.getRawCandidate(
+                candidateInfo_tup.center_xyz,
+                width_irc,
+            )
+            candidate_t = torch.from_numpy(candidate_a).to(torch.float32)
+            candidate_t = candidate_t.unsqueeze(0)
 
-        candidate_t = torch.from_numpy(candidate_a).to(torch.float32).unsqueeze(0)
         pos_t = torch.tensor(
-            [
-                not candidateInfo_tup.isNodule_bool,
-                candidateInfo_tup.isNodule_bool,
-            ],
+            [not candidateInfo_tup.isNodule_bool, candidateInfo_tup.isNodule_bool],
             dtype=torch.long,
         )
 
-        return (
-            candidate_t,
-            pos_t,
-            candidateInfo_tup.series_uid,
-            torch.tensor(center_irc),
-        )
+        return candidate_t, pos_t, candidateInfo_tup.series_uid, torch.tensor(center_irc)

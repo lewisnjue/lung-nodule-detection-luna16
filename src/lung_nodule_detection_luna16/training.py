@@ -69,6 +69,18 @@ class LunaTrainingApp:
             action='store_true',
             default=False,
         )
+        parser.add_argument('--augmented', help="Augment the training data.",
+            action='store_true', default=False)
+        parser.add_argument('--augment-flip', help="Randomly flip the data left-right, up-down, and front-back.",
+            action='store_true', default=False)
+        parser.add_argument('--augment-offset', help="Randomly offset the data slightly along the X and Y axes.",
+            action='store_true', default=False)
+        parser.add_argument('--augment-scale', help="Randomly increase or decrease the size of the candidate.",
+            action='store_true', default=False)
+        parser.add_argument('--augment-rotate', help="Randomly rotate the data around the head-foot axis.",
+            action='store_true', default=False)
+        parser.add_argument('--augment-noise', help="Randomly add noise to the data.",
+            action='store_true', default=False)
 
         self.cli_args = parser.parse_args(sys_argv)
         self.time_str = datetime.datetime.now().strftime("%Y-%m-%d_%H.%M.%S")
@@ -76,6 +88,17 @@ class LunaTrainingApp:
         self.trn_writer = None
         self.val_writer = None
         self.totalTrainingSamples_count = 0
+        self.augmentation_dict = {}
+        if self.cli_args.augmented or self.cli_args.augment_flip:
+            self.augmentation_dict['flip'] = True
+        if self.cli_args.augmented or self.cli_args.augment_offset:
+            self.augmentation_dict['offset'] = 0.1
+        if self.cli_args.augmented or self.cli_args.augment_scale:
+            self.augmentation_dict['scale'] = 0.2
+        if self.cli_args.augmented or self.cli_args.augment_rotate:
+            self.augmentation_dict['rotate'] = True
+        if self.cli_args.augmented or self.cli_args.augment_noise:
+            self.augmentation_dict['noise'] = 25.0
 
         self.use_cuda = torch.cuda.is_available()
         self.device = torch.device("cuda" if self.use_cuda else "cpu")
@@ -99,7 +122,8 @@ class LunaTrainingApp:
         train_ds = LunaDataset(
             val_stride=10,
             isValSet_bool=False,
-            ratio_int = int(self.cli_args.balanced)
+            ratio_int=int(self.cli_args.balanced),
+            augmentation_dict=self.augmentation_dict,
         )
         batch_size = self.cli_args.batch_size
         if self.use_cuda:
