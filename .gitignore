@@ -5,7 +5,10 @@ build/
 dist/
 wheels/
 data/
+run
+runs/
 
+runs/*
 nbs/.ipynb_checkpoints/
 *.egg-info
 data*/
