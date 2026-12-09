@@ -1,22 +1,43 @@
-from collections import namedtuple
-import math
-import random
-import logging
-import torch.nn.functional as F
+import os
 import copy
 import csv
 import functools
+import logging
+import math
+import random
+from collections import namedtuple
 from pathlib import Path
 
 import diskcache
 import numpy as np
 import SimpleITK as sitk
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from lung_nodule_detection_luna16.utils import IrcTuple, XyzTuple, irc2xyz, xyz2irc
+from lung_nodule_detection_luna16.utils import XyzTuple, xyz2irc
 
-raw_cache = diskcache.FanoutCache("data-unversioned/cache/luna_raw")
+DEFAULT_MHD_DATA_FOLDER = Path(
+    os.environ.get(
+        "LUNA_DATA_DIR",
+        "/kaggle/input/datasets/avc0706/luna16/",
+    )
+)
+RAW_CACHE_DIR = Path(
+    os.environ.get(
+        "LUNA_CACHE_DIR",
+        "data-unversioned/cache/luna_raw",
+    )
+)
+RAW_CACHE_SIZE_GB = int(os.environ.get("LUNA_CACHE_SIZE_GB", "20"))
+if RAW_CACHE_SIZE_GB <= 0:
+    raise ValueError("LUNA_CACHE_SIZE_GB must be greater than zero")
+
+raw_cache = diskcache.FanoutCache(
+    str(RAW_CACHE_DIR),
+    size_limit=RAW_CACHE_SIZE_GB * 1024**3,
+    eviction_policy="least-recently-used",
+)
 log = logging.getLogger(__name__)
 
 
@@ -93,13 +114,6 @@ CandidateInfoTuple = namedtuple(
     "CandidateInfoTuple",
     "isNodule_bool, diameter_mm, series_uid, center_xyz",
 )
-ROOT_DIR = Path(__file__).parent.parent.parent.resolve()
-DATA_FOLDER = Path(f"{ROOT_DIR}/data")
-DEFAULT_MHD_DATA_FOLDER = Path(f"{ROOT_DIR}/data")
-DEFAULT_MHD_DATA_FOLDER = Path(
-    "/kaggle/input/datasets/avc0706/luna16/"
-)  # overriden temporatry for kaggle testing
-
 DATA_FOLDER = DEFAULT_MHD_DATA_FOLDER
 
 
@@ -217,7 +231,7 @@ class Ct:
         return ct_chunk, center_irc
 
 
-@functools.lru_cache(maxsize=1, typed=True)
+@functools.lru_cache(maxsize=2, typed=True)
 def getCt(series_uid):
     return Ct(series_uid)
 
@@ -247,9 +261,7 @@ class LunaDataset(Dataset):
             self.use_cache = False
         else:
             self.candidateInfo_list = copy.copy(
-                getCandidateInfoList(
-                    mhd_data_folder="/kaggle/input/datasets/avc0706/luna16/"
-                )
+                getCandidateInfoList(mhd_data_folder=DEFAULT_MHD_DATA_FOLDER)
             )
             self.use_cache = True
 

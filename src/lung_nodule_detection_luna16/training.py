@@ -1,14 +1,17 @@
 import argparse
 import datetime
 import logging
+import math
 import os
 import sys
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim import SGD
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, DistributedSampler
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -28,6 +31,10 @@ METRICS_LOSS_NDX = 2
 METRICS_SIZE = 3
 
 
+def initDataLoaderWorker(_worker_id):
+    torch.set_num_threads(1)
+
+
 class LunaTrainingApp:
     def __init__(self, sys_argv=None) -> None:
         if sys_argv is None:
@@ -36,13 +43,13 @@ class LunaTrainingApp:
         parser = argparse.ArgumentParser()
         parser.add_argument(
             "--num-workers",
-            help="Number of worker processes for background data loading",
-            default=8,
+            help="Number of data-loader workers per GPU process",
+            default=2,
             type=int,
         )
         parser.add_argument(
             "--batch-size",
-            help="Batch size to use for training",
+            help="Batch size per GPU process",
             default=32,
             type=int,
         )
@@ -56,6 +63,11 @@ class LunaTrainingApp:
             "--tb-prefix",
             default="logs",
             help="Data prefix to use for TensorBoard run. Defalt to logs",
+        )
+        parser.add_argument(
+            "--checkpoint-dir",
+            default="models/luna_classification",
+            help="Directory for timestamped epoch and best checkpoints.",
         )
         parser.add_argument(
             "comment",
@@ -81,6 +93,19 @@ class LunaTrainingApp:
             action='store_true', default=False)
         parser.add_argument('--augment-noise', help="Randomly add noise to the data.",
             action='store_true', default=False)
+        parser.add_argument(
+            "--no-amp",
+            help="Disable CUDA mixed-precision training.",
+            action="store_false",
+            dest="amp",
+            default=True,
+        )
+        parser.add_argument(
+            "--compile",
+            help="Compile the model with torch.compile (may increase startup time).",
+            action="store_true",
+            default=False,
+        )
 
         self.cli_args = parser.parse_args(sys_argv)
         self.time_str = datetime.datetime.now().strftime("%Y-%m-%d_%H.%M.%S")
@@ -88,6 +113,7 @@ class LunaTrainingApp:
         self.trn_writer = None
         self.val_writer = None
         self.totalTrainingSamples_count = 0
+        self.best_validation_loss = math.inf
         self.augmentation_dict = {}
         if self.cli_args.augmented or self.cli_args.augment_flip:
             self.augmentation_dict['flip'] = True
@@ -101,7 +127,32 @@ class LunaTrainingApp:
             self.augmentation_dict['noise'] = 25.0
 
         self.use_cuda = torch.cuda.is_available()
-        self.device = torch.device("cuda" if self.use_cuda else "cpu")
+        self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        self.rank = int(os.environ.get("RANK", "0"))
+        self.local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        self.distributed = self.world_size > 1
+
+        if self.use_cuda:
+            if self.local_rank >= torch.cuda.device_count():
+                raise RuntimeError(
+                    f"LOCAL_RANK={self.local_rank} but only "
+                    f"{torch.cuda.device_count()} CUDA device(s) are visible"
+                )
+            torch.cuda.set_device(self.local_rank)
+            self.device = torch.device("cuda", self.local_rank)
+            torch.backends.cudnn.benchmark = True
+        else:
+            self.device = torch.device("cpu")
+
+        if self.distributed:
+            dist.init_process_group(
+                backend="nccl" if self.use_cuda else "gloo",
+                init_method="env://",
+            )
+
+        self.use_amp = self.cli_args.amp and self.use_cuda
+        self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+        self.loss_func = nn.CrossEntropyLoss(reduction="none")
 
         self.model = self.initModel()
         self.optimizer = self.initOptimizer()
@@ -109,14 +160,36 @@ class LunaTrainingApp:
     def initModel(self):
         model = LunaModel()
         if self.use_cuda:
-            log.info(f"Using CUDA; {torch.cuda.device_count()} devices.")
-            if torch.cuda.device_count() > 1:
-                model = nn.DataParallel(model)
-            model = model.to(self.device)
+            model = model.to(
+                self.device,
+                memory_format=torch.channels_last_3d,
+            )
+        if self.distributed:
+            model = DistributedDataParallel(
+                model,
+                device_ids=[self.local_rank] if self.use_cuda else None,
+                output_device=self.local_rank if self.use_cuda else None,
+                gradient_as_bucket_view=True,
+            )
+        if self.cli_args.compile:
+            model = torch.compile(model)
+
+        if self.is_main_process:
+            log.info(
+                "Using %s, world size %d, AMP %s, torch.compile %s",
+                self.device,
+                self.world_size,
+                self.use_amp,
+                self.cli_args.compile,
+            )
         return model
 
     def initOptimizer(self):
         return SGD(self.model.parameters(), lr=0.001, momentum=0.99)
+
+    @property
+    def is_main_process(self):
+        return self.rank == 0
 
     def initTrainDl(self):
         train_ds = LunaDataset(
@@ -125,15 +198,22 @@ class LunaTrainingApp:
             ratio_int=int(self.cli_args.balanced),
             augmentation_dict=self.augmentation_dict,
         )
-        batch_size = self.cli_args.batch_size
-        if self.use_cuda:
-            batch_size *= torch.cuda.device_count()
+        sampler = (
+            DistributedSampler(train_ds, shuffle=True)
+            if self.distributed
+            else None
+        )
 
         train_dl = DataLoader(
             train_ds,
-            batch_size=batch_size,
+            batch_size=self.cli_args.batch_size,
+            shuffle=sampler is None,
+            sampler=sampler,
             num_workers=self.cli_args.num_workers,
             pin_memory=self.use_cuda,
+            persistent_workers=self.cli_args.num_workers > 0,
+            prefetch_factor=2 if self.cli_args.num_workers > 0 else None,
+            worker_init_fn=initDataLoaderWorker,
         )
         return train_dl
 
@@ -142,15 +222,21 @@ class LunaTrainingApp:
             val_stride=10,
             isValSet_bool=True,
         )
-        batch_size = self.cli_args.batch_size
-        if self.use_cuda:
-            batch_size *= torch.cuda.device_count()
+        sampler = (
+            DistributedSampler(val_ds, shuffle=False)
+            if self.distributed
+            else None
+        )
 
         val_dl = DataLoader(
             val_ds,
-            batch_size=batch_size,
+            batch_size=self.cli_args.batch_size,
+            sampler=sampler,
             num_workers=self.cli_args.num_workers,
             pin_memory=self.use_cuda,
+            persistent_workers=self.cli_args.num_workers > 0,
+            prefetch_factor=2 if self.cli_args.num_workers > 0 else None,
+            worker_init_fn=initDataLoaderWorker,
         )
         return val_dl
 
@@ -166,47 +252,113 @@ class LunaTrainingApp:
             )
 
     def main(self):
-        log.info(f"Starting {type(self).__name__}, {self.cli_args}")
+        if self.is_main_process:
+            log.info(f"Starting {type(self).__name__}, {self.cli_args}")
 
         train_dl = self.initTrainDl()
         val_dl = self.initValDl()
 
         for epoch_ndx in range(1, self.cli_args.epochs + 1):
-            log.info(
-                "Epoch {} of {}, {}/{} batches of size {}*{}".format(
+            if isinstance(train_dl.sampler, DistributedSampler):
+                train_dl.sampler.set_epoch(epoch_ndx)
+            if self.is_main_process:
+                log.info(
+                    "Epoch %d of %d, %d/%d batches, global batch size %d",
                     epoch_ndx,
                     self.cli_args.epochs,
                     len(train_dl),
                     len(val_dl),
-                    self.cli_args.batch_size,
-                    (torch.cuda.device_count() if self.use_cuda else 1),
+                    self.cli_args.batch_size * self.world_size,
                 )
-            )
 
             trnMetrics_t = self.doTraining(epoch_ndx, train_dl)
-            self.logMetrics(epoch_ndx, "trn", trnMetrics_t)
+            trnMetrics_t = self.gatherMetrics(trnMetrics_t)
+            if self.is_main_process:
+                self.logMetrics(epoch_ndx, "trn", trnMetrics_t)
 
             valMetrics_t = self.doValidation(epoch_ndx, val_dl)
-            self.logMetrics(epoch_ndx, "val", valMetrics_t)
+            valMetrics_t = self.gatherMetrics(valMetrics_t)
+            if self.is_main_process:
+                self.logMetrics(epoch_ndx, "val", valMetrics_t)
+                validation_loss = valMetrics_t[METRICS_LOSS_NDX].mean().item()
+                is_best = validation_loss < self.best_validation_loss
+                if is_best:
+                    self.best_validation_loss = validation_loss
+                self.saveCheckpoint(epoch_ndx, validation_loss, is_best)
 
         if self.trn_writer is not None:
             self.trn_writer.close()
             self.val_writer.close()
+        if self.distributed:
+            dist.destroy_process_group()
+
+    def saveCheckpoint(self, epoch_ndx, validation_loss, is_best):
+        model = self.model
+        while True:
+            if isinstance(model, DistributedDataParallel):
+                model = model.module
+            elif hasattr(model, "_orig_mod"):
+                model = model._orig_mod
+            else:
+                break
+
+        checkpoint_dir = os.path.abspath(
+            os.path.join(self.cli_args.checkpoint_dir, self.time_str)
+        )
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        checkpoint = {
+            "epoch": epoch_ndx,
+            "validation_loss": validation_loss,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "arguments": vars(self.cli_args),
+            "augmentation_dict": self.augmentation_dict,
+        }
+
+        epoch_path = os.path.join(checkpoint_dir, f"epoch_{epoch_ndx:03d}.pt")
+        self.writeCheckpoint(checkpoint, epoch_path)
+        log.info("Saved epoch checkpoint to %s", epoch_path)
+
+        if is_best:
+            best_path = os.path.join(checkpoint_dir, "best.pt")
+            self.writeCheckpoint(checkpoint, best_path)
+            log.info(
+                "Validation loss improved to %.6f; saved best checkpoint to %s",
+                validation_loss,
+                best_path,
+            )
+
+    @staticmethod
+    def writeCheckpoint(checkpoint, checkpoint_path):
+        temporary_path = f"{checkpoint_path}.tmp"
+        torch.save(checkpoint, temporary_path)
+        os.replace(temporary_path, checkpoint_path)
+
+    def gatherMetrics(self, metrics_t):
+        if not self.distributed:
+            return metrics_t
+
+        gathered = [None] * self.world_size
+        dist.all_gather_object(gathered, metrics_t)
+        if self.is_main_process:
+            return torch.cat(gathered, dim=1)
+        return None
 
     def doTraining(self, epoch_ndx, train_dl):
         self.model.train()
         trnMetrics_g = torch.zeros(
             METRICS_SIZE,
-            len(train_dl.dataset),
+            len(train_dl.sampler),
             device=self.device,
         )
         train_progress = tqdm(
             train_dl,
             desc=f"E{epoch_ndx} Training",
             total=len(train_dl),
+            disable=not self.is_main_process,
         )
         for batch_ndx, batch_tup in enumerate(train_progress):
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
 
             loss_var = self.computeBatchLoss(
                 batch_ndx,
@@ -215,10 +367,12 @@ class LunaTrainingApp:
                 trnMetrics_g,
             )
 
-            loss_var.backward()
-            self.optimizer.step()
+            self.grad_scaler.scale(loss_var).backward()
+            self.grad_scaler.step(self.optimizer)
+            self.grad_scaler.update()
 
-        self.totalTrainingSamples_count += len(train_dl.dataset)
+        if self.is_main_process:
+            self.totalTrainingSamples_count += len(train_dl.dataset)
         return trnMetrics_g.to("cpu")
 
     def doValidation(self, epoch_ndx, val_dl):
@@ -226,13 +380,14 @@ class LunaTrainingApp:
             self.model.eval()
             valMetrics_g = torch.zeros(
                 METRICS_SIZE,
-                len(val_dl.dataset),
+                len(val_dl.sampler),
                 device=self.device,
             )
             val_progress = tqdm(
                 val_dl,
                 desc=f"E{epoch_ndx} Validation",
                 total=len(val_dl),
+                disable=not self.is_main_process,
             )
             for batch_ndx, batch_tup in enumerate(val_progress):
                 self.computeBatchLoss(
@@ -250,13 +405,16 @@ class LunaTrainingApp:
         input_g = input_t.to(self.device, non_blocking=True)
         label_g = label_t.to(self.device, non_blocking=True)
 
-        logits_g, probability_g = self.model(input_g)
+        if self.use_cuda:
+            input_g = input_g.to(memory_format=torch.channels_last_3d)
 
-        loss_func = nn.CrossEntropyLoss(reduction="none")
-        loss_g = loss_func(
-            logits_g,
-            label_g[:, 1],
-        )
+        with torch.autocast(
+            device_type=self.device.type,
+            dtype=torch.float16,
+            enabled=self.use_amp,
+        ):
+            logits_g, probability_g = self.model(input_g)
+            loss_g = self.loss_func(logits_g, label_g[:, 1])
 
         start_ndx = batch_ndx * batch_size
         end_ndx = start_ndx + label_t.size(0)
