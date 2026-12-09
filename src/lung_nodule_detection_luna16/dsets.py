@@ -296,8 +296,8 @@ class LunaDataset(Dataset):
 
     def __len__(self):
         # i will hard code but change because am not using full dataset for now;
-        if self.ratio_int:
-            return 200000  # change later
+        #if self.ratio_int:
+        #    return 200000  # change later
         return len(self.candidateInfo_list)
 
     def __getitem__(self, ndx):
