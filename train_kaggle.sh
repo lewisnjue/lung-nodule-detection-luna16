@@ -19,7 +19,10 @@ if [[ ! -f "$DATA_DIR/annotations.csv" || ! -f "$DATA_DIR/candidates.csv" ]]; th
     echo "Expected annotations.csv and candidates.csv under: $DATA_DIR" >&2
     exit 1
 fi
-if ! compgen -G "$DATA_DIR/subset*/*.mhd" > /dev/null; then
+if ! find "$DATA_DIR" \
+    -path '*/subset[0-9]*/*.mhd' \
+    \( -type f -o -type l \) \
+    -print -quit | grep -q .; then
     echo "No subset*/*.mhd scans found under: $DATA_DIR" >&2
     exit 1
 fi
